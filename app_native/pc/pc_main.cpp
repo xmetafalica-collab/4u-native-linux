@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <execinfo.h>
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 #include "hooks.h"
 #include "app_live.h"
@@ -79,9 +87,14 @@
 #include "mh4n/runtime.h"
 
 // windows.h last: it defines macros (Yield() is an empty one) that would break the project's declarations above it
+#if defined(_WIN32)
 #include <windows.h>
 #include <io.h>
 #include <shellapi.h>
+#else
+#include <unistd.h>
+#include <limits.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -97,14 +110,62 @@ using mh4n::u32;
 using mh4n::u64;
 using mh4n::u8;
 
+// MH4U_CONSOLE_LOG: the log goes to the console (stdout) as well as to log.txt (the launcher's own lines, on
+// stderr, still go to log.txt only). A SIGQUIT (kill -QUIT, or Ctrl-\) writes a backtrace. MH4U_WATCHDOG: after the
+// game folder screen, if the main thread stops logging for 15 s (a start that hangs), it gets a SIGUSR1 and writes a
+// backtrace of where it is, then ends (so a hang is in log.txt without having to send anything).
+bool g_console_log = false;
+long long NowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+std::atomic<long long> g_last_log_ms{0};
+#if !defined(_WIN32)
+std::atomic<bool> g_watchdog_armed{false};
+pthread_t g_main_thread{};
+void LogBacktrace(int sig) {
+    void* bt[64];
+    const int n = backtrace(bt, 64);
+    std::fprintf(stderr, "[app] backtrace (%d frames):\n", n);
+    backtrace_symbols_fd(bt, n, fileno(stderr));
+    if (g_console_log) {
+        std::fprintf(stdout, "[app] backtrace (%d frames):\n", n);
+        backtrace_symbols_fd(bt, n, fileno(stdout));
+    }
+    std::fflush(stderr), std::fflush(stdout);
+    _exit(128 + sig);
+}
+void Watchdog() {
+    for (;;) {
+        SDL_Delay(1000);
+        if (!g_watchdog_armed.load()) continue;
+        const long long last = g_last_log_ms.load();
+        if (last != 0 && NowMs() - last > 15000) {
+            g_watchdog_armed.store(false);
+            std::fprintf(stderr, "[app] the start has not logged for 15 s: a backtrace of the main thread follows\n");
+            pthread_kill(g_main_thread, SIGUSR1);  // (LogBacktrace writes it and ends)
+        }
+    }
+}
+#endif
+
 void Logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void Logf(const char* fmt, ...) {
+    g_last_log_ms.store(NowMs());
     va_list ap;
     va_start(ap, fmt);
     std::fputs("[app] ", stderr);
     std::vfprintf(stderr, fmt, ap);
     std::fputc('\n', stderr);
     va_end(ap);
+    if (g_console_log) {  // (the same line on the console: MH4U_CONSOLE_LOG)
+        va_start(ap, fmt);
+        std::fputs("[app] ", stdout);
+        std::vfprintf(stdout, fmt, ap);
+        std::fputc('\n', stdout);
+        va_end(ap);
+        std::fflush(stdout);
+    }
 }
 
 // ---- folders and files ---------------------------------------------------------------------------
@@ -117,14 +178,23 @@ const wchar_t* g_restart_arg = L"";  //   its argument: --choose-folder (the gam
 fs::path P(const std::string& utf8) { return mh4n::utf8::PathFromUtf8(utf8); }
 
 std::string Env(const char* name) {
+#if defined(_WIN32)
     const wchar_t* v = _wgetenv(mh4n::utf8::ToWide(name).c_str());
     return v != nullptr ? mh4n::utf8::FromWide(v) : std::string();
+#else
+    const char* v = getenv(name);
+    return v != nullptr ? std::string(v) : std::string();
+#endif
 }
 
 // (the CRT's environment, which the runtime's getenv reads; only when not set already, unless `force`)
 void SetEnv(const char* name, const std::string& value, bool force = true) {
     if (!force && !Env(name).empty()) return;
+#if defined(_WIN32)
     _wputenv_s(mh4n::utf8::ToWide(name).c_str(), mh4n::utf8::ToWide(value).c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
 }
 
 bool Exists(const std::string& path) {
@@ -191,7 +261,7 @@ void ReloadSaves() {
         g_paths.own_saves = g_paths.home + "/user";
         g_paths.backups = g_paths.home + "/save_backups";
     } else {
-        g_paths.own_saves = Trimmed(appdata.empty() ? g_paths.home : appdata) + "/MH4U";
+        g_paths.own_saves = Trimmed(appdata.empty() ? g_paths.home + "/user" : appdata + "/MH4U");
         g_paths.backups = g_paths.own_saves + "/save_backups";
     }
     std::string saves = Env("MH4U_SAVE_FOLDER");
@@ -201,30 +271,45 @@ void ReloadSaves() {
 
 // The runtime and the app log to stderr: into log.txt in the home, the last two sessions' kept as log_prev.txt and
 // log_prev2.txt (as Android's)
-// Milliseconds since Windows made this process (the start's steps in the log: what a first start waits for before the
+// Milliseconds since this process started (the start's steps in the log: what a first start waits for before the
 // window, the window, the game's first picture)
 long long MsSinceProcessStart() {
+#if defined(_WIN32)
     FILETIME created{}, exited{}, kernel{}, user{}, now{};
     if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return -1;
     GetSystemTimePreciseAsFileTime(&now);
     const auto ticks = [](const FILETIME& f) { return (static_cast<long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
     return (ticks(now) - ticks(created)) / 10000;
+#else
+    static const long long start = [] {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<long long>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+    }();
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<long long>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000 - start;
+#endif
 }
 
 void OpenLog() {
     const std::string log = g_paths.home + "/log.txt", prev = g_paths.home + "/log_prev.txt";
+    g_console_log = !Env("MH4U_CONSOLE_LOG").empty();  // (the log on the console too, for a debug run)
     std::error_code ec;
     fs::rename(P(prev), P(g_paths.home + "/log_prev2.txt"), ec);
     fs::rename(P(log), P(prev), ec);
-    if (_wfreopen(mh4n::utf8::ToWide(log).c_str(), L"w", stderr) != nullptr) {
+    if (freopen(log.c_str(), "w", stderr) != nullptr) {
         std::setvbuf(stderr, nullptr, _IONBF, 0);
+#if defined(_WIN32)
         SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))));
+#endif
         diag_log_ready();
     }
 }
 
-// Starts MH4U.exe again (a new process: the runtime runs once in one) and lets this one end
+// Starts MH4U again (a new process: the runtime runs once in one) and lets this one end
 void Relaunch(const wchar_t* arg) {
+#if defined(_WIN32)
     wchar_t exe[MAX_PATH];
     if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) return;
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\"";
@@ -243,6 +328,21 @@ void Relaunch(const wchar_t* arg) {
     } else {
         Logf("could not start again (error %lu)", GetLastError());
     }
+#else
+    char exe[PATH_MAX];
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) return;
+    exe[n] = '\0';
+    std::string argn;
+    if (arg != nullptr) {
+        for (const wchar_t* p = arg; *p; ++p) argn += static_cast<char>(*p);  // (the restart args are ASCII)
+    }
+    if (fork() == 0) {
+        execl(exe, exe, argn.empty() ? nullptr : argn.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    Logf("started again%s%s", argn.empty() ? "" : " ", argn.c_str());
+#endif
 }
 
 // ---- the screens, from the game thread to the window ---------------------------------------------
@@ -931,6 +1031,7 @@ void LoadDragTest() {
         Logf("test: the window's width changed at game frame %u, %d steps", g_drag_frame, g_drag_steps);
 }
 void StartDragTest(SDL_Window* window) {
+#if defined(_WIN32)
     HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
     if (hwnd == nullptr) return;
     const int steps = g_drag_steps, px = g_drag_px;
@@ -949,6 +1050,9 @@ void StartDragTest(SDL_Window* window) {
         g_drag_active.store(false);
     }).detach();
     Logf("test: the window's width is being changed (%d steps of %d px)", steps, px);
+#else
+    (void)window;
+#endif
 }
 void LiveShot(SDL_Renderer* renderer, int w, int h) {
     static unsigned saved = 0;
@@ -1025,6 +1129,11 @@ bool pc_action(const char* method) {
 
 int main(int argc, char* argv[]) {
     diag_start();
+#if !defined(_WIN32)
+    g_main_thread = pthread_self();
+    signal(SIGQUIT, LogBacktrace);  // (kill -QUIT <pid> writes a backtrace to log.txt: a start that hangs)
+    signal(SIGUSR1, LogBacktrace);  // (the watchdog's: the same, of the main thread)
+#endif
     pc_perf_name_threads();  // (the threads named for the [perf] lines and Windows' tools: pc_perf.h)
     // the mouse is a finger on the touch screen, as a mouse is on Android (SDL's touch events from it)
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "1");
@@ -1044,6 +1153,10 @@ int main(int argc, char* argv[]) {
         }
     OpenLog();
     std::fprintf(stderr, "[Info] App: MH4U for PC %s\n", MH4U_APP_VERSION);
+#if !defined(_WIN32)
+    Logf("pid %d", (int)getpid());  // (for a debug run: kill -QUIT <pid> for a backtrace)
+    std::thread(Watchdog).detach();  // (a backtrace if the start stops logging: MH4U_WATCHDOG)
+#endif
     diag_log_env();
     Logf("home %s, saves in %s", g_paths.home.c_str(), g_paths.save_folder.c_str());
     Logf("the start: main %lld ms after the process was made, the log at %lld ms (SDL's start between)", main_ms,
@@ -1069,21 +1182,25 @@ int main(int argc, char* argv[]) {
     PcGameFolder game_folder = pc_look_at_folder(folder, es);
     for (;;) {
         if (choose || !game_folder.problem.empty() || !Env("MH4U_LAUNCHER_SHOT").empty()) {
+            Logf("the start: the game folder screen%s", builder ? " (the builder)" : "");
             const std::string chosen = pc_launcher(game_folder, es, builder);
             builder = false;
             if (chosen.empty()) {
                 SDL_Quit();
                 return 0;
             }
+            Logf("the start: the game folder screen chose %s", chosen.c_str());
             game_folder = pc_look_at_folder(chosen, es);
             choose = false;
             if (!game_folder.problem.empty()) continue;
         }
+        Logf("the start: preparing the game's files");
         if (const std::string error = PrepareGameFiles(game_folder); !error.empty()) {
             Logf("the game's files: %s", error.c_str());
             game_folder.problem = error;
             continue;
         }
+        Logf("the start: the game's files are ready");
         break;
     }
     WriteText(g_paths.home + "/game_folder.txt", game_folder.folder + "\n");
@@ -1101,12 +1218,18 @@ int main(int argc, char* argv[]) {
 
     LoadTestSteps();
     pc_perf_start();
+#if !defined(_WIN32)
+    g_last_log_ms.store(NowMs());
+    g_watchdog_armed.store(true);  // (from here to the window: a hang writes a backtrace)
+#endif
     // The code library read ahead on a thread of its own, at low priority (as MHGU for PC's): on a hard disk its pages
     // otherwise come one at a time as the game first runs them, the first minutes' stutters; from the cache, at once
     std::thread([lib = code] {
+#if defined(_WIN32)
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
         const Uint64 t0 = SDL_GetTicks();
-        FILE* f = _wfopen(mh4n::utf8::ToWide(lib).c_str(), L"rb");
+        FILE* f = fopen(lib.c_str(), "rb");
         if (f == nullptr) return;
         std::vector<char> chunk(4 << 20);
         size_t total = 0, n = 0;
@@ -1115,6 +1238,7 @@ int main(int argc, char* argv[]) {
         Logf("the code library read ahead: %zu MB in %llu ms", total >> 20, static_cast<unsigned long long>(SDL_GetTicks() - t0));
     }).detach();
     LoadDragTest();
+    Logf("the start: the drag test");
     // The pipeline cache in a place of the user's own (%LOCALAPPDATA%\MH4U\cache\pipelines), not in the program's
     // folder: a new version unpacked into a new folder starts with every pipeline already known instead of compiling
     // them all again (the first start's black screen). MH4U_PIPELINE_DIR=<folder> names another; a home of the tests'
@@ -1127,6 +1251,7 @@ int main(int argc, char* argv[]) {
     }
     MakeDirs(pipeline_root + "/cache");
     cache_clear_start(pipeline_root);  // (<root>/cache/pipelines: the settings' Clear shader cache works on it there)
+    Logf("the start: the shader cache");
     // HD texture packs: the game folder's textures/, read in place (as Android's)
     if (Env("MH4N_TEXTURE_PACKS").empty()) {
         std::error_code ec;
@@ -1138,6 +1263,7 @@ int main(int argc, char* argv[]) {
     if (app_setting("Graphics", "HdPackSize", "full") == "half") SetEnv("MH4N_HD_SCALE", "half", false);
     MakeDirs(user);
     game_options_init(user);
+    Logf("the start: the game options");
     // a code mod that is on (the single-screen mod): the touch screen's menus are on the top screen
     bool code_mod = false, touch_start_set = false;
     {
@@ -1152,8 +1278,10 @@ int main(int argc, char* argv[]) {
         }
     }
     diag_log_ini("mh4u.ini (the port's game options)", user + "/mh4u.ini");
+    Logf("the start: the mods");
     content_init(user);
     content_set_game(game);
+    Logf("the start: the game's content");
     std::string eat_fast;  // the app's own cheats (faster eating and drinking, beside the .exe) an earlier build added,
     {                      // taken out: the one that was on becomes the Comforts' row (eat_fast, written below)
         std::ifstream own(P(g_paths.exe_dir + "/cheats/comer_rapido.txt"), std::ios::binary);
@@ -1161,9 +1289,11 @@ int main(int argc, char* argv[]) {
         if (!text.empty()) eat_fast = content_take_port_cheats(text);
     }
     verify_files_init(VerifyPaths{g_paths.home, game, code, user, g_paths.save_folder, MH4U_PC_CODE_ID});
+    Logf("the start: the files are checked");
     if (!Exists(user + "/mh4u.ini")) first_run_write(user + "/mh4u.ini", first_run_probe());
     else first_run_fill(user + "/mh4u.ini");
     if (!eat_fast.empty()) game_option_set("eat_fast", eat_fast);  // (the cheat that was on, as the row)
+    Logf("the start: the first run");
     {  // one screen (mh4u.ini's single_screen): the touch screen's corner starts hidden, as on Android
         std::string one = ReadKeyValues(user + "/mh4u.ini")["single_screen"];
         const bool on = one == "1" || one == "on" || one == "true" || one == "yes";
@@ -1191,8 +1321,12 @@ int main(int argc, char* argv[]) {
     // OpenGL draws the window's picture (pc_screens.cpp: the renderer's buffers with no copy, the colour filter, PS1
     // style, frame generation); SDL's default renderer (Direct3D 11) if a GL context can't be had (MH4U_RENDERER=<SDL's
     // name of one>: that one, a test)
+    Logf("the start: creating the window");
     SDL_Window* window = pc_display_create_window("MH4U", start_display, SDL_WINDOW_OPENGL);
     Logf("the start: the window at %lld ms", MsSinceProcessStart());
+#if !defined(_WIN32)
+    g_watchdog_armed.store(false);  // (the window is up: the start is past the hang)
+#endif
     if (window == nullptr) {
         Logf("SDL_CreateWindow: %s", SDL_GetError());
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "MH4U", SDL_GetError(), nullptr);

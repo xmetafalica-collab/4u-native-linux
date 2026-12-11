@@ -176,7 +176,10 @@ private:
         }
         const u64 delay = archive->GetOpenDelayNs();
         std::shared_ptr<FileBackend> file;
+        std::string _ps(path.path.data.begin(), path.path.data.end());
+        MH4N_LOG(Info, kLog, "OpenFile path='{}' mode=0x{:X}", _ps, mode);
         const Result result = archive->OpenFile(path.path, mode, attributes, &file);
+        MH4N_LOG(Info, kLog, "OpenFile path='{}' -> 0x{:08X}", _ps, result);
         return ReplyOpen(request, result, std::move(file), delay);
     }
 
