@@ -3,7 +3,7 @@ name: Release
 # Builds MH4U for PC and publishes a GitHub Release automatically.
 #   - push a tag vX.Y.Z  -> build and publish the release for that tag
 #   - Run workflow (manual) -> build only, upload the artifacts (no release)
-# Linux x64 is the target. (The Windows build is disabled for now: it is not the priority and only slows the run down.)
+# Linux x64 is the target.
 
 on:
   push:
@@ -18,6 +18,9 @@ on:
 
 permissions:
   contents: write
+
+env:
+  SDL_VERSION: "3.4.18"
 
 jobs:
   linux:
@@ -43,17 +46,26 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build python3 pkg-config curl ca-certificates \
+            build-essential cmake ninja-build python3 pkg-config curl ca-certificates ccache \
             libasound2-dev libpulse-dev libjack-dev libsndio-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libxfixes-dev \
             libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev \
             libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libglu1-mesa-dev \
             libdbus-1-dev libudev-dev liburing-dev libusb-1.0-0-dev libdecor-0-dev
 
-      - name: Build SDL3 3.4.18 (static)
+      - name: Cache SDL3 (static + src)
+        id: cache-sdl3
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/sdl3
+            ${{ runner.temp }}/SDL3-${{ env.SDL_VERSION }}
+          key: sdl3-linux-x64-${{ env.SDL_VERSION }}-${{ runner.os }}
+
+      - name: Build SDL3 (static)
+        if: steps.cache-sdl3.outputs.cache-hit != 'true'
         run: |
           set -e
-          SDL_VERSION=3.4.18
           curl -fL -o "$RUNNER_TEMP/SDL3.tar.gz" \
             "https://github.com/libsdl-org/SDL/releases/download/release-$SDL_VERSION/SDL3-$SDL_VERSION.tar.gz"
           tar -xzf "$RUNNER_TEMP/SDL3.tar.gz" -C "$RUNNER_TEMP"
@@ -62,17 +74,31 @@ jobs:
             -DSDL_STATIC=ON -DSDL_SHARED=OFF -DSDL_TEST=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
           cmake --build "$RUNNER_TEMP/sdl3-build" --target install --parallel
 
-      - name: Build MH4U
+      - name: Compute build ID
+        id: build_id
         run: |
           ID=$(python3 mh4n/tools/build_game.py --print-id --pc)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
           echo "PC code library id $ID"
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mh4u-linux-${{ steps.build_id.outputs.id }}
+          restore-keys: |
+            ccache-mh4u-linux-
+
+      - name: Build MH4U
+        env:
+          CCACHE_DIR: /home/runner/.cache/ccache
+        run: |
           SDL3_DIR="$HOME/sdl3/lib/cmake/SDL3" bash scripts/build_pc_linux.sh -DSDL3_DIR="$HOME/sdl3/lib/cmake/SDL3"
 
       - name: Package
         run: |
-          ID=$(python3 mh4n/tools/build_game.py --print-id --pc)
           B="$PWD/build/pc" ROOT="$PWD" MH4N="$PWD/mh4n" SDL3="$HOME/sdl3" \
-            SDL3_SRC="$RUNNER_TEMP/SDL3-3.4.18" PY=python3 ID="$ID" PACK=1 \
+            SDL3_SRC="$RUNNER_TEMP/SDL3-$SDL_VERSION" PY=python3 ID="${{ steps.build_id.outputs.id }}" PACK=1 \
             bash app_native/pc/make_folder_linux.sh
 
       - name: Upload build artifacts
@@ -120,33 +146,3 @@ jobs:
             build/pc/MH4U-Linux-*.tar.gz.sha256
           fail_on_unmatched_files: true
           make_latest: ${{ !contains(steps.ver.outputs.tag, '-') }}
-
-  # Windows x64 build is disabled for now (not the priority; it only slows the run down).
-  # Re-enable by uncommenting the job below.
-  #
-  # windows:
-  #   name: Windows x64 (best effort)
-  #   runs-on: windows-latest
-  #   continue-on-error: true
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - name: Fetch llvm-mingw
-  #       shell: pwsh
-  #       run: |
-  #         $ver = "20241217"
-  #         $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$ver/llvm-mingw-$ver-ucrt-x86_64.zip"
-  #         Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\llvm-mingw.zip"
-  #         Expand-Archive -Path "$env:RUNNER_TEMP\llvm-mingw.zip" -DestinationPath "$env:RUNNER_TEMP\llvm-mingw" -Force
-  #         "LLVM_MINGW=$env:RUNNER_TEMP\llvm-mingw\llvm-mingw-$ver-ucrt-x86_64" | Out-File -Append $env:GITHUB_ENV
-  #     - name: Build MH4U (Windows)
-  #       shell: bash
-  #       run: |
-  #         export PATH="$RUNNER_TEMP/llvm-mingw/llvm-mingw-20241217-ucrt-x86_64/bin:$PATH"
-  #         PACK=1 bash scripts/build_pc.sh
-  #     - uses: actions/upload-artifact@v4
-  #       with:
-  #         name: MH4U-Windows
-  #         path: |
-  #           build/pc/MH4U-PC-*.zip
-  #           build/pc/MH4U-PC-*.zip.sha256
-  #         if-no-files-found: error
