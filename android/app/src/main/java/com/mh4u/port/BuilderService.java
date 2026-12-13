@@ -44,6 +44,8 @@ import java.util.Map;
  * degrees pauses it (SIGSTOP to its processes), until 42, and for 5 minutes at most at a time, then it goes on with one
  * compiler for at least 5 minutes before it may pause again; the battery at 15 % or less and not charging pauses it
  * until it charges. Go on anyway (the screen, while paused) ends both pauses for the rest of the run: one compiler.
+ * (1.2) The heat limit's High (HeatLimit) moves each step one hotter; its No limit does none of this for the heat: all
+ * the compilers, no pause for the battery's heat (heatState).
  * A build that says nothing for a minute gets a line in its log each minute with what its processes are doing (quiet).
  * Cancelled, closed by Android or cut by a reboot, it keeps its work folder: the next run goes on from the objects
  * already compiled (phone_build.py). Its process closed by the system while the app lives (signal 9: memory, or a
@@ -77,6 +79,7 @@ public class BuilderService extends Service {
         volatile float batteryC = Float.NaN;  // (the battery's temperature at the last heat check, for the screen)
         volatile long lastLine;  // (when the build last said something: quiet)
         volatile boolean anyway;  // (Go on anyway: no pause for the rest of the run, ACTION_ANYWAY)
+        volatile int heatLimit;  // (v11, 1.2: the heat limit, HeatLimit's NORMAL, HIGH or NONE, read as the run starts)
         volatile int attempt = 1;  // (the run's go after its process was closed by the system: RETRIES)
         final ArrayDeque<String> tail = new ArrayDeque<>();
         boolean active() {
@@ -253,6 +256,7 @@ public class BuilderService extends Service {
         job.folder = dest == null ? "" : dest;
         job.started = job.stageStarted = System.currentTimeMillis();
         job.anyway = false;
+        job.heatLimit = HeatLimit.level(this);  // (v11: High, a device with a fan; 1.2: No limit, the player's own risk)
         job.attempt = 1;
         cancel = false;
         changed();
@@ -296,7 +300,7 @@ public class BuilderService extends Service {
                     say(log, "  (not known: " + e + ")");
                 }
             }
-            say(log, "heat at the start: " + heatReading());  // (one reading in every log, a cool phone's too)
+            say(log, "heat at the start (heat limit " + HeatLimit.name(job.heatLimit) + "): " + heatReading());  // (one reading in every log, a cool phone's too)
             sweep(this);  // (what a clear the app was closed in left)
             BuilderTools.writeText(stateFile(this), "running\n" + game + "\n" + update + "\n" + (mod == null ? "" : mod) + "\n" + dest);
             BuilderTools.ensure(this, new BuilderTools.Progress() {
@@ -512,6 +516,7 @@ public class BuilderService extends Service {
         } catch (IOException ignored) {
         }
         Log.i(TAG, "builder: " + status + (errorStage.isEmpty() ? "" : " in " + errorStage + ": " + errorText));
+        new Thread(() -> PublicFolder.copyLogs(this), "builder-logs").start();  // (v11: its log in the visible folder too)
         if (wake != null && wake.isHeld()) wake.release();
         main.post(() -> {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -562,6 +567,9 @@ public class BuilderService extends Service {
     /** The battery at this temperature (degrees C) or above pauses the build, whatever the thermal status says, until it is
      *  below BATTERY_COOLED; the only heat that pauses it. */
     static final float BATTERY_HOT = 47f, BATTERY_COOLED = 42f;
+    /** (v11) The high heat limit's (HeatLimit: a device with a fan, the player's choice with its warning): the battery's
+     *  pause from this temperature, until below the second. */
+    static final float BATTERY_HOT_HIGH = 52f, BATTERY_COOLED_HIGH = 47f;
     /** A thermal status of severe or worse with the battery below this is taken as a wrong reading and counts as warm:
      *  some phones report a high status whatever their heat (a player's in a freezer paused "too hot", 2026-11-15; an Oppo
      *  Reno 3's with its battery at 35 degrees, 1.0.2; a OnePlus GN2200's severe, headroom 1.09, at 37.9 degrees and in a
@@ -600,15 +608,38 @@ public class BuilderService extends Service {
      */
     static String heatState(String was, int status, float batteryC, int level, boolean charging, long pausedMs,
                             long sinceResumeMs, boolean anyway) {
+        return heatState(was, status, batteryC, level, charging, pausedMs, sinceResumeMs, anyway, HeatLimit.NORMAL);
+    }
+
+    /**
+     * (v11) `limit` HeatLimit.HIGH, the high heat limit (a device with a fan): a thermal status one step hotter for each
+     * state (moderate runs, severe is warm, critical or worse hot), and the battery's pause at BATTERY_HOT_HIGH, until
+     * below BATTERY_COOLED_HIGH. The rest as above.
+     * (1.2) HeatLimit.NONE, No limit (the player's choice, at their own risk): the heat counts for nothing, all the
+     * compilers always and no pause for the battery's heat; only the battery's charge still pauses it (15 % or less and
+     * not charging, until it charges or passes 20 %; Go on anyway ends that pause too). What the system and the maker do
+     * with a hot phone (their own slowing down, closing the build's processes) still happens.
+     */
+    static String heatState(String was, int status, float batteryC, int level, boolean charging, long pausedMs,
+                            long sinceResumeMs, boolean anyway, int limit) {
+        if (limit == HeatLimit.NONE) {
+            if (anyway) return "running";
+            if (was.equals("paused-battery")) return charging || level > 20 ? "running" : was;
+            if (!charging && level <= 15 && level >= 0) return "paused-battery";
+            return "running";
+        }
+        final boolean high = limit == HeatLimit.HIGH;
         int thermal = wrongReading(status, batteryC) ? PowerManager.THERMAL_STATUS_MODERATE : status;
+        if (high && thermal > PowerManager.THERMAL_STATUS_NONE) thermal--;
+        final float hot = high ? BATTERY_HOT_HIGH : BATTERY_HOT, cooled = high ? BATTERY_COOLED_HIGH : BATTERY_COOLED;
         boolean slowed = was.equals("warm") || was.equals("hot") || was.equals("paused-hot");
         String heat = thermal >= PowerManager.THERMAL_STATUS_SEVERE ? "hot"
                 : thermal == PowerManager.THERMAL_STATUS_MODERATE ? "warm"
                 : thermal == PowerManager.THERMAL_STATUS_LIGHT && slowed ? "warm" : "running";
         // (a hot battery, or one cooling down from it: one compiler)
-        if (batteryC >= BATTERY_HOT || (batteryC >= BATTERY_COOLED && slowed)) heat = "hot";
+        if (batteryC >= hot || (batteryC >= cooled && slowed)) heat = "hot";
         boolean pausedHot = was.equals("paused-hot");
-        boolean batteryHot = pausedHot ? batteryC >= BATTERY_COOLED : batteryC >= BATTERY_HOT;
+        boolean batteryHot = pausedHot ? batteryC >= cooled : batteryC >= hot;
         if (batteryHot && !anyway) {
             if (pausedHot) return pausedMs < PAUSE_MAX_MS ? was : "hot";
             return sinceResumeMs >= RUN_BETWEEN_PAUSES_MS ? "paused-hot" : "hot";
@@ -679,7 +710,7 @@ public class BuilderService extends Service {
 
     private void watchHeatLoop(OutputStream log) {
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        boolean saidWrong = false, saidAnyway = false;
+        boolean saidWrong = false, saidAnyway = false, saidHigh = false;
         String saidStage = "";  // (a reading at each stage: heatReading)
         long saidQuiet = 0;
         long pausedAt = 0, resumedAt = 0;  // (this pause for the battery's heat began; the last one ended: heatState)
@@ -708,11 +739,21 @@ public class BuilderService extends Service {
                         + (Float.isNaN(headroom) ? "" : String.format(Locale.ROOT, ", headroom %.2f", headroom))
                         + (Float.isNaN(batteryC) ? ", battery temperature unknown" : String.format(Locale.ROOT, ", battery %.1f C", batteryC))
                         + ", battery " + level + "%" + (charging ? ", charging" : "");
-                if (wrong != saidWrong) {
+                if (wrong != saidWrong && job.heatLimit != HeatLimit.NONE) {  // (1.2: with no limit it counts for nothing)
                     saidWrong = wrong;
                     say(log, wrong ? "heat: " + reading + ": the status is taken as a wrong reading (the battery is under "
                                      + (int) BATTERY_COOL + " C): two compilers"
                                    : "heat: " + reading + ": the status agrees with the battery's heat again");
+                }
+                if (job.heatLimit == HeatLimit.NONE && !saidHigh) {  // (1.2)
+                    saidHigh = true;
+                    say(log, "heat: no heat limit (the player's choice, at their own risk): all the compilers whatever the "
+                             + "heat, no pause for the battery's heat; what the system does with a hot phone still happens");
+                }
+                if (job.heatLimit == HeatLimit.HIGH && !saidHigh) {
+                    saidHigh = true;
+                    say(log, "heat: the high heat limit (a device with a fan, the player's choice): a status one step "
+                             + "hotter for each state, the battery's pause at " + (int) BATTERY_HOT_HIGH + " C");
                 }
                 if (job.anyway && !saidAnyway) {
                     saidAnyway = true;
@@ -721,12 +762,13 @@ public class BuilderService extends Service {
                 long now = System.currentTimeMillis();
                 String was = job.status;
                 String want = heatState(was, status, batteryC, level, charging, pausedAt > 0 ? now - pausedAt : 0,
-                                        resumedAt > 0 ? now - resumedAt : Long.MAX_VALUE, job.anyway);
+                                        resumedAt > 0 ? now - resumedAt : Long.MAX_VALUE, job.anyway, job.heatLimit);
                 if (!want.equals(was)) {
                     if (want.equals("paused-hot")) pausedAt = now;
                     if (was.equals("paused-hot")) {
                         resumedAt = now;
-                        if (!job.anyway && now - pausedAt >= PAUSE_MAX_MS && batteryC >= BATTERY_COOLED)
+                        if (!job.anyway && now - pausedAt >= PAUSE_MAX_MS
+                            && batteryC >= (job.heatLimit == HeatLimit.HIGH ? BATTERY_COOLED_HIGH : BATTERY_COOLED))
                             say(log, "heat: paused " + PAUSE_MAX_MS / 60000 + " min, the most at a time: on with one compiler");
                     }
                     Log.i(TAG, "builder: " + want + " (" + reading + ")");

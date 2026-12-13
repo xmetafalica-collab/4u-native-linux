@@ -31,6 +31,7 @@
 
 #include "imgui.h"
 
+#include "app_palette.h"
 #include "perfstats.h"
 #ifdef _WIN32
 #include "pc_stats.h"
@@ -41,6 +42,7 @@ void perfstats_set_pc_level(int level) { g_pc_level = level; }
 
 // (MHGU's settings gave these: here the app sets them)
 static std::atomic<bool> g_show_stats{false};
+static std::atomic<int> g_stats_size{0};  // (v11) perfstats_set_size
 static std::atomic<float> g_stats_fps_cap{30.0f};
 static std::atomic<int> g_stats_language{0};
 extern "C" void perfstats_set(bool visible, float fps_cap, bool spanish) {
@@ -93,10 +95,11 @@ jclass device_stats_class(JNIEnv *env) {
 }
 #endif
 
-const ImU32 WINE = IM_COL32(50, 25, 24, 230), RED = IM_COL32(176, 34, 30, 255), MOSS = IM_COL32(80, 142, 54, 255),
-            GOLD = IM_COL32(222, 186, 96, 255), DIM = IM_COL32(222, 186, 96, 150), INK = IM_COL32(244, 232, 200, 255),
+// (the MH4U's dusk violet, app_palette.h, by the old names: WINE the plate, RED and MOSS its two rules)
+const ImU32 WINE = pal::alpha(pal::PANEL, 230), RED = pal::RULE_OUT, MOSS = pal::RULE_IN,
+            GOLD = pal::GOLD, DIM = pal::alpha(pal::GOLD, 150), INK = pal::INK,
             // (the FPS and the temperature: green, gold or red, lighter than the rules' to read well on the plate)
-            GOOD = IM_COL32(132, 204, 96, 255), BAD = IM_COL32(236, 84, 64, 255);
+            GOOD = pal::GOOD, BAD = pal::BAD;
 
 // v with one decimal: a comma in Spanish
 void decimal(char *buf, size_t size, double v, bool comma) {
@@ -272,9 +275,11 @@ extern "C" void perfstats_draw(float w, float h) {
     }
 #endif
 
-    // the plate: text 2.6% of the screen's height (smaller, down to 80%, if it would not fit the gap)
+    // the plate: text 2.6% of the screen's height (smaller, down to 80%, if it would not fit the gap); v11, as the MHGU
+    // port's StatsSize: Small 1.8 %, Large 3.4 %
     ImFont *font = ImGui::GetFont();
-    float fs = .026f * h, line = .004f * h, padx = .5f * fs, pady = .22f * fs, tw = 0;
+    const int size = g_stats_size.load(std::memory_order_relaxed);
+    float fs = (size == 1 ? .018f : size == 2 ? .034f : .026f) * h, line = .004f * h, padx = .5f * fs, pady = .22f * fs, tw = 0;
     for (int i = 0; i < nr; i++) tw += font->CalcTextSizeA(fs, FLT_MAX, 0, runs[i].text).x;
     float lo = .49f * w, hi = .76f * w;
     if (tw + 2 * padx > hi - lo) {
@@ -345,3 +350,5 @@ extern "C" void perfstats_draw(float w, float h) {
     }
 #endif
 }
+
+void perfstats_set_size(int size) { g_stats_size.store(size == 1 || size == 2 ? size : 0, std::memory_order_relaxed); }
